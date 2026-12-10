@@ -1267,7 +1267,10 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
     setCompletingTask(task);
   };
 
-  const handleConfirmCompletion = (choice: 'keep_7_days' | 'hide_immediately') => {
+  const handleConfirmCompletion = (
+    choice: 'keep_7_days' | 'hide_immediately',
+    completionNote?: string
+  ) => {
     if (!completingTask) return;
     const now = new Date();
     const dateStr = now.toLocaleDateString('pt-BR');
@@ -1277,9 +1280,14 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
       ? new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString()
       : undefined;
 
-    const noteText = choice === 'keep_7_days'
+    const baseNoteText = choice === 'keep_7_days'
       ? `Atividade concluída em ${dateStr}. Mantida visível na lista por 7 dias.`
       : `Atividade concluída em ${dateStr}. Movida para o histórico imediatamente.`;
+
+    const trimmedCompletionNote = completionNote?.trim();
+    const noteText = trimmedCompletionNote
+      ? `${baseNoteText}\n\nNota de conclusão:\n${trimmedCompletionNote}`
+      : baseNoteText;
 
     if (completingTask.isCritical) {
       cancelCriticalAlert(completingTask.id);
