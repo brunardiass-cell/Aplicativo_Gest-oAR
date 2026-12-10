@@ -3,13 +3,31 @@ import { Project, Task, TeamMember, RegulatoryStandard, ActivityPlanTemplate } f
 import { 
   LayoutDashboard, FolderKanban, Activity, CheckCircle, AlertTriangle, 
   User, Briefcase, Calendar, Map, Kanban, LayoutGrid, X, Search, 
-  Users, ArrowUpRight, Info, Clock, ArrowLeft, Sliders, CheckSquare, ListTodo
+  Users, ArrowUpRight, Info, Clock, ArrowLeft, Sliders, CheckSquare, ListTodo,
+  Eye, MessageSquare, FileText, StickyNote
 } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
 import ProjectGanttView from './ProjectGanttView';
 import ProjectKanbanView from './ProjectKanbanView';
 import ProjectFlowView from './ProjectFlowView';
 import ProjectActivityMap from './ProjectActivityMap';
+
+const normalizeProjectMatchKey = (value?: string): string =>
+  (value || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[–—]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const formatDateBRSimple = (dateStr?: string): string => {
+  if (!dateStr) return 'Sem prazo';
+  const normalized = dateStr.includes('T') ? dateStr : `${dateStr}T00:00:00`;
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) return dateStr;
+  return d.toLocaleDateString('pt-BR');
+};
 
 interface ComiteGestorViewProps {
   tasks: Task[];
@@ -19,6 +37,7 @@ interface ComiteGestorViewProps {
   regulatoryStandards: RegulatoryStandard[];
   onImpersonate: (member: TeamMember) => void;
   onOpenRegulatoryModal: (activityName: string) => void;
+  onViewTask?: (task: Task) => void;
   defaultTab?: 'dashboard' | 'projects';
 }
 
@@ -30,6 +49,7 @@ const ComiteGestorView: React.FC<ComiteGestorViewProps> = ({
   regulatoryStandards,
   onImpersonate,
   onOpenRegulatoryModal,
+  onViewTask,
   defaultTab = 'dashboard'
 }) => {
   const [activeTab, setActiveTab] = useState<'dashboard' | 'projects'>(defaultTab);
@@ -42,7 +62,11 @@ const ComiteGestorView: React.FC<ComiteGestorViewProps> = ({
   // Dashboard state
   const [searchTerm, setSearchTerm] = useState('');
   const [projectSearchTerm, setProjectSearchTerm] = useState('');
-  const [dashboardSubTab, setDashboardSubTab] = useState<'pessoas' | 'projetos'>('pessoas');
+  const [dashboardSubTab, setDashboardSubTab] = useState<'pessoas' | 'projetos' | 'atividades_equipe'>('pessoas');
+  const [teamTasksProjectFilter, setTeamTasksProjectFilter] = useState<string>('Todos');
+  const [teamTasksMemberFilter, setTeamTasksMemberFilter] = useState<string>('Todos');
+  const [teamTasksStatusFilter, setTeamTasksStatusFilter] = useState<'todas' | 'abertas' | 'concluidas'>('todas');
+  const [teamTasksSearch, setTeamTasksSearch] = useState<string>('');
   
   // Project visualization state
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
@@ -50,6 +74,74 @@ const ComiteGestorView: React.FC<ComiteGestorViewProps> = ({
   const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
 
   const activeProjects = useMemo(() => projects.filter(p => !p.deleted), [projects]);
+
+  const projectLinkedTasks = useMemo(() => {
+    const projectLookup: Record<string, Project> = {};
+    activeProjects.forEach(p => {
+      const nameKey = normalizeProjectMatchKey(p.name);
+      const idKey = normalizeProjectMatchKey(p.id);
+      if (nameKey) projectLookup[nameKey] = p;
+      if (idKey) projectLookup[idKey] = p;
+    });
+
+    return tasks
+      .filter(t => {
+        if (t.deleted) return false;
+        const key = normalizeProjectMatchKey(t.project);
+        if (!key || key === 'geral') return false;
+        return Boolean(projectLookup[key]);
+      })
+      .map(t => ({
+        task: t,
+        project: projectLookup[normalizeProjectMatchKey(t.project)]
+      }));
+  }, [tasks, activeProjects]);
+
+  const linkedTaskCountsByProjectId = useMemo(() => {
+    const counts: Record<string, { total: number; open: number }> = {};
+    projectLinkedTasks.forEach(({ task, project }) => {
+      if (!counts[project.id]) counts[project.id] = { total: 0, open: 0 };
+      counts[project.id].total += 1;
+      if (task.status !== 'Concluída' && task.status !== 'Não Aplicável') {
+        counts[project.id].open += 1;
+      }
+    });
+    return counts;
+  }, [projectLinkedTasks]);
+
+  const teamTasksMembersList = useMemo(() => {
+    const set = new Set<string>();
+    projectLinkedTasks.forEach(({ task }) => {
+      if (task.projectLead) set.add(task.projectLead);
+    });
+    return ['Todos', ...Array.from(set).sort((a, b) => a.localeCompare(b))];
+  }, [projectLinkedTasks]);
+
+  const filteredProjectLinkedTasks = useMemo(() => {
+    const q = teamTasksSearch.trim().toLowerCase();
+    return projectLinkedTasks
+      .filter(({ task, project }) => {
+        if (teamTasksProjectFilter !== 'Todos' && project.id !== teamTasksProjectFilter) return false;
+        if (teamTasksMemberFilter !== 'Todos' && task.projectLead !== teamTasksMemberFilter) return false;
+        const isDone = task.status === 'Concluída';
+        if (teamTasksStatusFilter === 'abertas' && (isDone || task.status === 'Não Aplicável')) return false;
+        if (teamTasksStatusFilter === 'concluidas' && !isDone) return false;
+        if (q) {
+          const latestNote = task.updates?.[0]?.note || '';
+          const hay = `${task.activity} ${task.description || ''} ${project.name} ${task.projectLead} ${latestNote}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const aDone = a.task.status === 'Concluída';
+        const bDone = b.task.status === 'Concluída';
+        if (aDone !== bDone) return aDone ? 1 : -1;
+        const dateA = a.task.completionDate ? new Date(a.task.completionDate + 'T00:00:00').getTime() : Number.MAX_SAFE_INTEGER;
+        const dateB = b.task.completionDate ? new Date(b.task.completionDate + 'T00:00:00').getTime() : Number.MAX_SAFE_INTEGER;
+        return dateA - dateB;
+      });
+  }, [projectLinkedTasks, teamTasksProjectFilter, teamTasksMemberFilter, teamTasksStatusFilter, teamTasksSearch]);
 
   const now = useMemo(() => new Date(), []);
   const currentMonth = useMemo(() => now.getMonth(), [now]);
@@ -375,6 +467,15 @@ const ComiteGestorView: React.FC<ComiteGestorViewProps> = ({
             >
               <FolderKanban size={14} /> Atividades dos Projetos
             </button>
+            <button 
+              onClick={() => setDashboardSubTab('atividades_equipe')} 
+              className={`whitespace-nowrap px-6 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition flex items-center gap-2 ${dashboardSubTab === 'atividades_equipe' ? 'bg-brand-primary text-white shadow-md' : 'text-slate-400 hover:bg-slate-50'}`}
+            >
+              <ListTodo size={14} /> Registros da Equipe
+              <span className={`px-2 py-0.5 rounded-full text-[9px] font-black ${dashboardSubTab === 'atividades_equipe' ? 'bg-white/20 text-white' : 'bg-teal-50 text-teal-700'}`}>
+                {projectLinkedTasks.length}
+              </span>
+            </button>
           </div>
 
           {/* Sub Tab: Pessoas */}
@@ -607,16 +708,30 @@ const ComiteGestorView: React.FC<ComiteGestorViewProps> = ({
                       </div>
                     </div>
 
-                    {/* View Project flow Button */}
-                    <button 
-                      onClick={() => {
-                        setSelectedProjectId(project.id);
-                        setActiveTab('projects');
-                      }}
-                      className="w-full py-3 bg-slate-50 hover:bg-brand-primary hover:text-white text-slate-600 rounded-2xl text-[10px] font-black uppercase tracking-widest transition flex items-center justify-center gap-2 border border-slate-150"
-                    >
-                      Ver Fluxo do Projeto <ArrowUpRight size={14} />
-                    </button>
+                    {/* Action buttons */}
+                    <div className="space-y-2">
+                      <button 
+                        type="button"
+                        onClick={() => {
+                          setTeamTasksProjectFilter(project.id);
+                          setDashboardSubTab('atividades_equipe');
+                        }}
+                        className="w-full py-2.5 bg-teal-50 hover:bg-teal-100 text-teal-800 rounded-2xl text-[10px] font-black uppercase tracking-widest transition flex items-center justify-center gap-2 border border-teal-100"
+                      >
+                        <ListTodo size={13} />
+                        Atividades da Equipe ({linkedTaskCountsByProjectId[project.id]?.total || 0})
+                      </button>
+
+                      <button 
+                        onClick={() => {
+                          setSelectedProjectId(project.id);
+                          setActiveTab('projects');
+                        }}
+                        className="w-full py-3 bg-slate-50 hover:bg-brand-primary hover:text-white text-slate-600 rounded-2xl text-[10px] font-black uppercase tracking-widest transition flex items-center justify-center gap-2 border border-slate-150"
+                      >
+                        Ver Fluxo do Projeto <ArrowUpRight size={14} />
+                      </button>
+                    </div>
                   </div>
                 ))}
 
@@ -647,6 +762,210 @@ const ComiteGestorView: React.FC<ComiteGestorViewProps> = ({
                       </BarChart>
                     </ResponsiveContainer>
                   </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Sub Tab: Registros da Equipe nos Projetos (acesso simples para o Comitê Gestor) */}
+          {dashboardSubTab === 'atividades_equipe' && (
+            <div className="space-y-5 animate-in fade-in duration-200">
+              <div className="bg-white p-5 sm:p-6 rounded-3xl border border-slate-200/80 shadow-sm space-y-4">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-lg font-black text-slate-800 uppercase tracking-tighter">
+                      Atividades dos Projetos — Registros da Equipe
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5 font-medium">
+                      Visão simples das atividades cadastradas por todos os membros vinculadas a cada projeto.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setDashboardSubTab('projetos')}
+                      className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-extrabold transition flex items-center gap-1.5"
+                    >
+                      <ArrowLeft size={13} /> Voltar aos Projetos
+                    </button>
+                  </div>
+                </div>
+
+                {/* Filtros simples */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setTeamTasksStatusFilter('todas')}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                      teamTasksStatusFilter === 'todas'
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    Todas ({projectLinkedTasks.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTeamTasksStatusFilter('abertas')}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                      teamTasksStatusFilter === 'abertas'
+                        ? 'bg-brand-primary text-white border-brand-primary'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    Em aberto ({projectLinkedTasks.filter(i => i.task.status !== 'Concluída' && i.task.status !== 'Não Aplicável').length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTeamTasksStatusFilter('concluidas')}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                      teamTasksStatusFilter === 'concluidas'
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    Concluídas ({projectLinkedTasks.filter(i => i.task.status === 'Concluída').length})
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div className="relative">
+                    <Search size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                    <input
+                      type="text"
+                      value={teamTasksSearch}
+                      onChange={e => setTeamTasksSearch(e.target.value)}
+                      placeholder="Buscar atividade, projeto ou membro..."
+                      className="w-full pl-9 pr-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 outline-none focus:bg-white focus:ring-2 focus:ring-brand-primary/20"
+                    />
+                  </div>
+
+                  <select
+                    value={teamTasksProjectFilter}
+                    onChange={e => setTeamTasksProjectFilter(e.target.value)}
+                    className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 outline-none focus:bg-white focus:ring-2 focus:ring-brand-primary/20"
+                  >
+                    <option value="Todos">Projeto: Todos os Projetos</option>
+                    {activeProjects.map(p => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({linkedTaskCountsByProjectId[p.id]?.total || 0})
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    value={teamTasksMemberFilter}
+                    onChange={e => setTeamTasksMemberFilter(e.target.value)}
+                    className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 outline-none focus:bg-white focus:ring-2 focus:ring-brand-primary/20"
+                  >
+                    {teamTasksMembersList.map(m => (
+                      <option key={m} value={m}>
+                        {m === 'Todos' ? 'Membro: Todos os Membros' : m}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Lista limpa e simples */}
+              {filteredProjectLinkedTasks.length === 0 ? (
+                <div className="bg-white p-14 text-center border border-dashed border-slate-200 rounded-3xl space-y-2">
+                  <ListTodo size={40} className="mx-auto text-slate-300" />
+                  <p className="text-slate-500 font-black uppercase text-xs tracking-wider">
+                    Nenhuma atividade registrada encontrada para estes filtros.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {filteredProjectLinkedTasks.map(({ task, project }) => {
+                    const isDone = task.status === 'Concluída';
+                    const latestNote = task.updates && task.updates.length > 0 ? task.updates[0] : null;
+                    const typeLabel =
+                      task.activityType === 'meeting'
+                        ? 'Reunião'
+                        : task.activityType === 'report' || task.isReport
+                        ? 'Relatório'
+                        : task.activityType === 'note'
+                        ? 'Nota'
+                        : 'Tarefa';
+
+                    return (
+                      <div
+                        key={task.id}
+                        onClick={() => onViewTask && onViewTask(task)}
+                        className={`bg-white rounded-2xl border p-4 sm:p-5 shadow-xs hover:shadow-md transition flex flex-col gap-2.5 ${
+                          onViewTask ? 'cursor-pointer' : ''
+                        } ${
+                          isDone ? 'border-emerald-200/80 bg-emerald-50/10' : 'border-slate-200/80 hover:border-teal-300'
+                        }`}
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-teal-50 text-teal-800 border border-teal-200 text-[10px] font-black uppercase">
+                                <FolderKanban size={11} /> {project.name}
+                              </span>
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-100 text-slate-700 border border-slate-200 text-[10px] font-black uppercase">
+                                {task.activityType === 'meeting' ? <Calendar size={10} /> : task.activityType === 'note' ? <StickyNote size={10} /> : <FileText size={10} />}
+                                {typeLabel}
+                              </span>
+                              <span className={`px-2 py-0.5 rounded-lg text-[10px] font-black uppercase border ${
+                                isDone
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : task.status === 'Em Andamento'
+                                  ? 'bg-blue-50 text-blue-700 border-blue-200'
+                                  : 'bg-slate-100 text-slate-600 border-slate-200'
+                              }`}>
+                                {task.status}
+                              </span>
+                            </div>
+
+                            <h4 className={`text-sm font-black text-slate-900 ${isDone ? 'line-through text-slate-500' : ''}`}>
+                              {task.activity}
+                            </h4>
+
+                            {latestNote && (
+                              <p className="text-xs text-slate-600 font-medium line-clamp-2">
+                                <strong className="text-slate-700">Última nota ({latestNote.user}):</strong> {latestNote.note}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0" onClick={e => e.stopPropagation()}>
+                            {onViewTask && (
+                              <button
+                                type="button"
+                                onClick={() => onViewTask(task)}
+                                className="px-3 py-1.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-[11px] font-extrabold transition flex items-center gap-1"
+                              >
+                                <Eye size={13} /> Detalhes
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 font-semibold">
+                          <div className="flex flex-wrap items-center gap-3">
+                            <span className="inline-flex items-center gap-1 text-slate-700 font-bold">
+                              <User size={12} className="text-teal-600" /> {task.projectLead || 'Não informado'}
+                            </span>
+                            <span>
+                              Coord. Projeto: <strong className="text-slate-700">{project.responsible || 'Não definido'}</strong>
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-3">
+                            <span className="inline-flex items-center gap-1">
+                              <Clock size={12} /> Prazo: <strong className="text-slate-700">{formatDateBRSimple(task.completionDate)}</strong>
+                            </span>
+                            <span className="inline-flex items-center gap-1">
+                              <MessageSquare size={12} /> {task.updates?.length || 0}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>

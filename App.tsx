@@ -2577,7 +2577,56 @@ const App: React.FC = () => {
     });
   }, [allMicroTasksForUser, projTask_projectFilter, projTask_statusFilter, projTask_assigneeFilter, projTask_dateFilterType, projTask_startDateFilter, projTask_endDateFilter]);
   
-  const uniqueProjectsForMicroTasks = useMemo(() => ['Todos', ...Array.from(new Set(allMicroTasksForUser.map(m => m.projectName)))], [allMicroTasksForUser]);
+  const normalizeProjectMatchKey = (value?: string): string =>
+    (value || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[–—]/g, '-')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const responsibleProjectsForUser = useMemo(() => {
+    if (!selectedProfile) return [];
+    const isComite =
+      selectedProfile.isComiteGestor ||
+      selectedProfile.name === 'Comitê Gestor' ||
+      selectedProfile.name === 'Visão Geral da Equipe';
+    return projects.filter(
+      p => !p.deleted && (isComite || isNameMatch(p.responsible, selectedProfile.name))
+    );
+  }, [projects, selectedProfile]);
+
+  const projectLinkedMemberTasks = useMemo(() => {
+    if (responsibleProjectsForUser.length === 0) return [];
+    const projectKeys = new Set<string>();
+    responsibleProjectsForUser.forEach(p => {
+      const nameKey = normalizeProjectMatchKey(p.name);
+      const idKey = normalizeProjectMatchKey(p.id);
+      if (nameKey) projectKeys.add(nameKey);
+      if (idKey) projectKeys.add(idKey);
+    });
+
+    return tasks.filter(t => {
+      if (t.deleted) return false;
+      const taskProjKey = normalizeProjectMatchKey(t.project);
+      if (!taskProjKey || taskProjKey === 'geral') return false;
+      return projectKeys.has(taskProjKey);
+    });
+  }, [tasks, responsibleProjectsForUser]);
+
+  const uniqueProjectsForMicroTasks = useMemo(
+    () => [
+      'Todos',
+      ...Array.from(
+        new Set([
+          ...allMicroTasksForUser.map(m => m.projectName),
+          ...responsibleProjectsForUser.map(p => p.name)
+        ])
+      )
+    ],
+    [allMicroTasksForUser, responsibleProjectsForUser]
+  );
   const uniqueAssigneesForMicroTasks = useMemo(() => ['Todos', ...Array.from(new Set(allMicroTasksForUser.map(m => m.assignee)))], [allMicroTasksForUser]);
 
   const activeProfileOwnerName = selectedProfile?.name || account?.name || 'Usuário';
@@ -3131,6 +3180,7 @@ const App: React.FC = () => {
               regulatoryStandards={regulatoryStandards}
               onImpersonate={handleImpersonate}
               onOpenRegulatoryModal={openRegulatoryModal}
+              onViewTask={(task) => { setSelectedTask(task); setIsDetailsOpen(true); }}
             />
           ) : (
             <VisaoGeral 
@@ -3226,6 +3276,9 @@ const App: React.FC = () => {
             ) : (
               <ProjectTaskBoard 
                 microTasks={microTasksForBoard} 
+                memberTasks={projectLinkedMemberTasks}
+                responsibleProjects={responsibleProjectsForUser}
+                onViewTask={(task) => { setSelectedTask(task); setIsDetailsOpen(true); }}
                 onNavigateToProject={handleNavigateToProject}
                 onSaveMicroNotification={handleSaveMicroNotification}
                 profileOwnerEmail={activeProfileOwnerEmail}
@@ -3263,6 +3316,7 @@ const App: React.FC = () => {
               regulatoryStandards={regulatoryStandards}
               onImpersonate={handleImpersonate}
               onOpenRegulatoryModal={openRegulatoryModal}
+              onViewTask={(task) => { setSelectedTask(task); setIsDetailsOpen(true); }}
             />
           ) : (
             <ProjectsManager 

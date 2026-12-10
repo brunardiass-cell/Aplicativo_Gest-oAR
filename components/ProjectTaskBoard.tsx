@@ -1,14 +1,34 @@
-
-import React, { useMemo } from 'react';
-import { MicroActivityStatus } from '../types';
+import React, { useMemo, useState } from 'react';
+import { MicroActivityStatus, Project, RegulatoryStandard, Task } from '../types';
 import { AugmentedMicroActivity } from '../App';
-import { SlidersHorizontal, AlertTriangle, User, Clock, CheckCircle, ArrowRight, Eye, ListTodo, DollarSign, X, ShieldCheck, Bell, BellRing } from 'lucide-react';
-import { useState } from 'react';
-import { RegulatoryStandard } from '../types';
+import {
+  SlidersHorizontal,
+  AlertTriangle,
+  User,
+  Clock,
+  CheckCircle,
+  Eye,
+  ListTodo,
+  DollarSign,
+  X,
+  ShieldCheck,
+  Bell,
+  BellRing,
+  Users,
+  FolderKanban,
+  Search,
+  MessageSquare,
+  FileText,
+  Calendar,
+  StickyNote
+} from 'lucide-react';
 import { ActivityNotificationModal, ActivityNotificationConfig } from './ActivityNotificationModal';
 
 interface ProjectTaskBoardProps {
   microTasks: AugmentedMicroActivity[];
+  memberTasks?: Task[];
+  responsibleProjects?: Project[];
+  onViewTask?: (task: Task) => void;
   onNavigateToProject: (projectId: string) => void;
   onSaveMicroNotification?: (projectId: string, macroId: string, microId: string, config: ActivityNotificationConfig) => void;
   profileOwnerEmail?: string;
@@ -32,8 +52,41 @@ interface ProjectTaskBoardProps {
   onOpenRegulatoryModal: (activityName: string) => void;
 }
 
+const normalizeProjectMatchKey = (value?: string): string =>
+  (value || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[–—]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const formatDateBR = (dateStr?: string): string => {
+  if (!dateStr) return 'Sem prazo';
+  const normalized = dateStr.includes('T') ? dateStr : `${dateStr}T00:00:00`;
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) return dateStr;
+  return d.toLocaleDateString('pt-BR');
+};
+
+const getActivityTypeMeta = (task: Task) => {
+  if (task.activityType === 'meeting') {
+    return { label: 'Reunião', icon: <Calendar size={11} />, cls: 'bg-purple-50 text-purple-700 border-purple-200' };
+  }
+  if (task.activityType === 'report' || task.isReport) {
+    return { label: 'Relatório', icon: <FileText size={11} />, cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' };
+  }
+  if (task.activityType === 'note') {
+    return { label: 'Nota', icon: <StickyNote size={11} />, cls: 'bg-amber-50 text-amber-800 border-amber-200' };
+  }
+  return { label: 'Tarefa', icon: <CheckCircle size={11} />, cls: 'bg-teal-50 text-teal-700 border-teal-200' };
+};
+
 const ProjectTaskBoard: React.FC<ProjectTaskBoardProps> = ({
   microTasks,
+  memberTasks = [],
+  responsibleProjects = [],
+  onViewTask,
   onNavigateToProject,
   onSaveMicroNotification,
   profileOwnerEmail,
@@ -56,9 +109,91 @@ const ProjectTaskBoard: React.FC<ProjectTaskBoardProps> = ({
   regulatoryStandards,
   onOpenRegulatoryModal
 }) => {
+  const [sectionTab, setSectionTab] = useState<'member_tasks' | 'micro_tasks'>('member_tasks');
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [detailType, setDetailType] = useState<'prerequisites' | 'budget' | null>(null);
   const [notifTargetMicro, setNotifTargetMicro] = useState<AugmentedMicroActivity | null>(null);
+
+  // Filtros das atividades cadastradas pelos membros vinculadas aos projetos
+  const [memberSearch, setMemberSearch] = useState('');
+  const [memberProjectFilter, setMemberProjectFilter] = useState<string>('Todos');
+  const [memberAuthorFilter, setMemberAuthorFilter] = useState<string>('Todos');
+  const [memberStatusTab, setMemberStatusTab] = useState<'todas' | 'abertas' | 'concluidas'>('todas');
+
+  const resolveMatchedProject = (task: Task): Project | undefined => {
+    const key = normalizeProjectMatchKey(task.project);
+    if (!key) return undefined;
+    return responsibleProjects.find(
+      p => normalizeProjectMatchKey(p.name) === key || normalizeProjectMatchKey(p.id) === key
+    );
+  };
+
+  const memberAuthors = useMemo(() => {
+    const set = new Set<string>();
+    memberTasks.forEach(t => {
+      if (t.projectLead) set.add(t.projectLead);
+    });
+    return ['Todos', ...Array.from(set).sort((a, b) => a.localeCompare(b))];
+  }, [memberTasks]);
+
+  const memberProjectOptions = useMemo(() => {
+    const set = new Set<string>();
+    responsibleProjects.forEach(p => set.add(p.name));
+    memberTasks.forEach(t => {
+      const matched = resolveMatchedProject(t);
+      if (matched) set.add(matched.name);
+      else if (t.project) set.add(t.project);
+    });
+    return ['Todos', ...Array.from(set).sort((a, b) => a.localeCompare(b))];
+  }, [responsibleProjects, memberTasks]);
+
+  const openMemberTasksCount = useMemo(
+    () => memberTasks.filter(t => t.status !== 'Concluída' && t.status !== 'Não Aplicável').length,
+    [memberTasks]
+  );
+
+  const completedMemberTasksCount = useMemo(
+    () => memberTasks.filter(t => t.status === 'Concluída').length,
+    [memberTasks]
+  );
+
+  const filteredMemberTasks = useMemo(() => {
+    const searchLower = memberSearch.trim().toLowerCase();
+    return [...memberTasks]
+      .filter(t => {
+        const isDone = t.status === 'Concluída';
+        if (memberStatusTab === 'abertas' && (isDone || t.status === 'Não Aplicável')) return false;
+        if (memberStatusTab === 'concluidas' && !isDone) return false;
+
+        if (memberProjectFilter !== 'Todos') {
+          const matched = resolveMatchedProject(t);
+          const projName = matched ? matched.name : t.project;
+          if (normalizeProjectMatchKey(projName) !== normalizeProjectMatchKey(memberProjectFilter)) {
+            return false;
+          }
+        }
+
+        if (memberAuthorFilter !== 'Todos' && t.projectLead !== memberAuthorFilter) {
+          return false;
+        }
+
+        if (searchLower) {
+          const latestNote = t.updates?.[0]?.note || '';
+          const haystack = `${t.activity} ${t.description || ''} ${t.project} ${t.projectLead} ${(t.collaborators || []).join(' ')} ${latestNote}`.toLowerCase();
+          if (!haystack.includes(searchLower)) return false;
+        }
+
+        return true;
+      })
+      .sort((a, b) => {
+        const aDone = a.status === 'Concluída';
+        const bDone = b.status === 'Concluída';
+        if (aDone !== bDone) return aDone ? 1 : -1;
+        const dateA = a.completionDate ? new Date(a.completionDate + 'T00:00:00').getTime() : Number.MAX_SAFE_INTEGER;
+        const dateB = b.completionDate ? new Date(b.completionDate + 'T00:00:00').getTime() : Number.MAX_SAFE_INTEGER;
+        return dateA - dateB;
+      });
+  }, [memberTasks, memberStatusTab, memberProjectFilter, memberAuthorFilter, memberSearch, responsibleProjects]);
 
   const sortedMicroTasks = useMemo(() => {
     return [...microTasks].sort((a, b) => {
@@ -73,54 +208,340 @@ const ProjectTaskBoard: React.FC<ProjectTaskBoardProps> = ({
     });
   }, [microTasks]);
 
+  const todayStart = useMemo(() => {
+    const d = new Date();
+    d.setHours(0, 0, 0, 0);
+    return d;
+  }, []);
+
   return (
-    <div className="space-y-6">
-      <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
-        <div className="flex flex-wrap items-end gap-4">
-          <h3 className="text-[10px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-2 pr-4 self-center shrink-0">
-            <SlidersHorizontal size={14}/> Filtros
-          </h3>
-          <div className="flex-1 min-w-[150px]">
-              <label className="text-[9px] font-bold text-slate-500">Projeto</label>
-              <select value={projectFilter} onChange={(e) => onProjectFilterChange(e.target.value)} className="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-800 outline-none">
-                  {uniqueProjects.map(p => (<option key={p} value={p}>{p}</option>))}
-              </select>
-          </div>
-          <div className="flex-1 min-w-[150px]">
-              <label className="text-[9px] font-bold text-slate-500">Status</label>
-              <select value={statusFilter} onChange={(e) => onStatusFilterChange(e.target.value as any)} className="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-800 outline-none">
-                  <option value="Todos">Todos</option>
-                  <option value="Planejado">Planejado</option>
-                  <option value="Em andamento">Em andamento</option>
-                  <option value="Concluído com restrições">Concluído com restrições</option>
-                  <option value="A repetir / retrabalho">A repetir / retrabalho</option>
-                  <option value="Concluído e aprovado">Concluído e aprovado</option>
-              </select>
-          </div>
-           <div className="flex-1 min-w-[150px]">
-                <label className="text-[9px] font-bold text-slate-500">Atribuído a</label>
-                <select value={assigneeFilter} onChange={(e) => onAssigneeFilterChange(e.target.value)} className="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-800 outline-none">
-                    {uniqueAssignees.map(a => (<option key={a} value={a}>{a}</option>))}
-                </select>
-            </div>
-          <div className="flex-1 min-w-[150px]">
-              <label className="text-[9px] font-bold text-slate-500">Data de Entrega</label>
-              <select value={dateFilterType} onChange={(e) => onDateFilterTypeChange(e.target.value as any)} className="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-800 outline-none">
-                  <option value="all">Não filtrar</option><option value="dueDate">Filtrar por Prazo</option>
-              </select>
-          </div>
-          <div className="flex-1 min-w-[120px]">
-              <label className="text-[9px] font-bold text-slate-500">De</label>
-              <input type="date" value={startDateFilter} onChange={(e) => onStartDateFilterChange(e.target.value)} disabled={dateFilterType === 'all'} className="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-800 outline-none disabled:opacity-50"/>
-          </div>
-          <div className="flex-1 min-w-[120px]">
-              <label className="text-[9px] font-bold text-slate-500">Até</label>
-              <input type="date" value={endDateFilter} onChange={(e) => onEndDateFilterChange(e.target.value)} disabled={dateFilterType === 'all'} className="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-800 outline-none disabled:opacity-50"/>
-          </div>
+    <div className="space-y-5">
+      {/* Seletor entre Atividades Cadastradas pela Equipe nos Projetos vs Microatividades do Plano */}
+      <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSectionTab('member_tasks')}
+            className={`px-4 py-2 rounded-xl text-[11px] font-black uppercase tracking-wider transition flex items-center gap-2 ${
+              sectionTab === 'member_tasks'
+                ? 'bg-teal-700 text-white shadow-sm'
+                : 'bg-slate-50 text-slate-600 hover:bg-slate-100 border border-slate-200'
+            }`}
+          >
+            <Users size={14} />
+            Atividades da Equipe nos Projetos
+            <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+              sectionTab === 'member_tasks' ? 'bg-white/20 text-white' : 'bg-teal-50 text-teal-700'
+            }`}>
+              {memberTasks.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSectionTab('micro_tasks')}
+            className={`px-4 py-2 rounded-xl text-[11px] font-black uppercase tracking-wider transition flex items-center gap-2 ${
+              sectionTab === 'micro_tasks'
+                ? 'bg-slate-900 text-white shadow-sm'
+                : 'bg-slate-50 text-slate-600 hover:bg-slate-100 border border-slate-200'
+            }`}
+          >
+            <ListTodo size={14} />
+            Microatividades do Plano
+            <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+              sectionTab === 'micro_tasks' ? 'bg-white/20 text-white' : 'bg-slate-200 text-slate-600'
+            }`}>
+              {microTasks.length}
+            </span>
+          </button>
+        </div>
+
+        <div className="text-[11px] font-bold text-slate-500 flex items-center gap-1.5">
+          <FolderKanban size={14} className="text-teal-600 shrink-0" />
+          <span>
+            {responsibleProjects.length === 1
+              ? `1 projeto sob sua responsabilidade`
+              : `${responsibleProjects.length} projetos sob sua responsabilidade`}
+          </span>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+      {sectionTab === 'member_tasks' ? (
+        <div className="space-y-4">
+          {/* Barra de Filtros Simples */}
+          <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setMemberStatusTab('todas')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                    memberStatusTab === 'todas'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  Todas ({memberTasks.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMemberStatusTab('abertas')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                    memberStatusTab === 'abertas'
+                      ? 'bg-teal-700 text-white border-teal-700'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  Em aberto ({openMemberTasksCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMemberStatusTab('concluidas')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                    memberStatusTab === 'concluidas'
+                      ? 'bg-emerald-600 text-white border-emerald-600'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  Concluídas ({completedMemberTasksCount})
+                </button>
+              </div>
+
+              <p className="text-[11px] font-medium text-slate-500">
+                Exibindo atividades cadastradas por todos os membros vinculadas aos projetos sob sua responsabilidade.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="relative">
+                <Search size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={memberSearch}
+                  onChange={e => setMemberSearch(e.target.value)}
+                  placeholder="Pesquisar atividade, membro ou nota..."
+                  className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 outline-none focus:bg-white focus:ring-2 focus:ring-teal-500/20"
+                />
+              </div>
+
+              <select
+                value={memberProjectFilter}
+                onChange={e => setMemberProjectFilter(e.target.value)}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 outline-none focus:bg-white focus:ring-2 focus:ring-teal-500/20"
+              >
+                {memberProjectOptions.map(pName => (
+                  <option key={pName} value={pName}>
+                    {pName === 'Todos' ? 'Projeto: Todos os meus projetos' : pName}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={memberAuthorFilter}
+                onChange={e => setMemberAuthorFilter(e.target.value)}
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 outline-none focus:bg-white focus:ring-2 focus:ring-teal-500/20"
+              >
+                {memberAuthors.map(author => (
+                  <option key={author} value={author}>
+                    {author === 'Todos' ? 'Membro: Todos os membros' : author}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* Lista de Atividades dos Membros vinculadas aos projetos */}
+          {filteredMemberTasks.length === 0 ? (
+            <div className="py-16 px-6 text-center bg-white rounded-3xl border border-dashed border-slate-200 space-y-2">
+              <Users className="mx-auto text-slate-300" size={40} />
+              <p className="text-slate-600 font-black uppercase text-xs tracking-wider">
+                {responsibleProjects.length === 0
+                  ? 'Você ainda não está como responsável por nenhum projeto.'
+                  : 'Nenhuma atividade vinculada encontrada para os filtros selecionados.'}
+              </p>
+              <p className="text-xs text-slate-400 font-medium">
+                Quando qualquer membro da equipe cadastrar uma atividade vinculada a um dos seus projetos, ela aparecerá automaticamente aqui.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {filteredMemberTasks.map(task => {
+                const matchedProject = resolveMatchedProject(task);
+                const typeMeta = getActivityTypeMeta(task);
+                const isCompleted = task.status === 'Concluída';
+                const isOverdue =
+                  !isCompleted &&
+                  task.status !== 'Não Aplicável' &&
+                  Boolean(task.completionDate) &&
+                  new Date(task.completionDate + 'T00:00:00') < todayStart;
+                const latestNote = task.updates && task.updates.length > 0 ? task.updates[0] : null;
+
+                return (
+                  <div
+                    key={task.id}
+                    onClick={() => onViewTask && onViewTask(task)}
+                    className={`bg-white rounded-2xl border p-4 sm:p-5 shadow-xs hover:shadow-md transition cursor-pointer flex flex-col gap-3 ${
+                      isCompleted
+                        ? 'border-emerald-200/80 bg-emerald-50/15'
+                        : isOverdue
+                        ? 'border-rose-300 ring-1 ring-rose-100'
+                        : 'border-slate-200/90 hover:border-teal-300'
+                    }`}
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-teal-50 text-teal-800 border border-teal-200 text-[10px] font-black uppercase tracking-wider">
+                            <FolderKanban size={11} />
+                            {matchedProject?.name || task.project}
+                          </span>
+                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[10px] font-black uppercase ${typeMeta.cls}`}>
+                            {typeMeta.icon} {typeMeta.label}
+                          </span>
+                          <span className={`px-2 py-0.5 rounded-lg text-[10px] font-black uppercase border ${
+                            isCompleted
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : task.status === 'Em Andamento'
+                              ? 'bg-blue-50 text-blue-700 border-blue-200'
+                              : task.status === 'Pausado'
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                              : 'bg-slate-100 text-slate-600 border-slate-200'
+                          }`}>
+                            {task.status}
+                          </span>
+                          {task.priority && task.priority !== 'Sem prioridade' && (
+                            <span className={`px-2 py-0.5 rounded-lg text-[10px] font-black uppercase border ${
+                              task.priority === 'Urgente' || task.priority === 'Alta'
+                                ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                : task.priority === 'Média'
+                                ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                : 'bg-slate-50 text-slate-500 border-slate-200'
+                            }`}>
+                              {task.priority}
+                            </span>
+                          )}
+                        </div>
+
+                        <h4 className={`text-sm font-black text-slate-900 leading-snug ${isCompleted ? 'line-through text-slate-500' : ''}`}>
+                          {task.activity}
+                        </h4>
+
+                        {task.description && (
+                          <p className="text-xs text-slate-600 font-medium line-clamp-2">
+                            {task.description}
+                          </p>
+                        )}
+
+                        {latestNote && (
+                          <div className="mt-1.5 px-3 py-2 rounded-xl bg-slate-50 border border-slate-100 text-[11px] text-slate-600">
+                            <span className="font-black text-slate-700">Última atualização ({latestNote.user}):</span>{' '}
+                            <span className="line-clamp-2">{latestNote.note}</span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex sm:flex-col items-center sm:items-end justify-between gap-2 shrink-0" onClick={e => e.stopPropagation()}>
+                        <div className="flex items-center gap-1.5">
+                          {onViewTask && (
+                            <button
+                              type="button"
+                              onClick={() => onViewTask(task)}
+                              className="px-3 py-1.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-[11px] font-extrabold transition flex items-center gap-1"
+                            >
+                              <Eye size={13} /> Detalhes
+                            </button>
+                          )}
+                          {matchedProject && (
+                            <button
+                              type="button"
+                              onClick={() => onNavigateToProject(matchedProject.id)}
+                              className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-black text-white text-[11px] font-extrabold transition flex items-center gap-1"
+                            >
+                              <FolderKanban size={12} /> Projeto
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold text-slate-500">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <span className="inline-flex items-center gap-1.5 text-slate-700 font-bold">
+                          <User size={13} className="text-teal-600" />
+                          Membro: {task.projectLead || 'Não informado'}
+                        </span>
+                        {task.collaborators && task.collaborators.length > 0 && (
+                          <span className="text-slate-500">
+                            Colaboradores: <strong className="text-slate-700">{task.collaborators.join(', ')}</strong>
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3">
+                        <span className={`inline-flex items-center gap-1 font-bold ${isOverdue ? 'text-rose-600' : 'text-slate-600'}`}>
+                          <Clock size={12} />
+                          Prazo: {formatDateBR(task.completionDate)}
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-slate-500 font-bold">
+                          <MessageSquare size={12} />
+                          {task.updates?.length || 0} {task.updates?.length === 1 ? 'nota' : 'notas'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
+          <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+            <div className="flex flex-wrap items-end gap-4">
+              <h3 className="text-[10px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-2 pr-4 self-center shrink-0">
+                <SlidersHorizontal size={14}/> Filtros
+              </h3>
+              <div className="flex-1 min-w-[150px]">
+                  <label className="text-[9px] font-bold text-slate-500">Projeto</label>
+                  <select value={projectFilter} onChange={(e) => onProjectFilterChange(e.target.value)} className="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-800 outline-none">
+                      {uniqueProjects.map(p => (<option key={p} value={p}>{p}</option>))}
+                  </select>
+              </div>
+              <div className="flex-1 min-w-[150px]">
+                  <label className="text-[9px] font-bold text-slate-500">Status</label>
+                  <select value={statusFilter} onChange={(e) => onStatusFilterChange(e.target.value as any)} className="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-800 outline-none">
+                      <option value="Todos">Todos</option>
+                      <option value="Planejado">Planejado</option>
+                      <option value="Em andamento">Em andamento</option>
+                      <option value="Concluído com restrições">Concluído com restrições</option>
+                      <option value="A repetir / retrabalho">A repetir / retrabalho</option>
+                      <option value="Concluído e aprovado">Concluído e aprovado</option>
+                  </select>
+              </div>
+               <div className="flex-1 min-w-[150px]">
+                    <label className="text-[9px] font-bold text-slate-500">Atribuído a</label>
+                    <select value={assigneeFilter} onChange={(e) => onAssigneeFilterChange(e.target.value)} className="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-800 outline-none">
+                        {uniqueAssignees.map(a => (<option key={a} value={a}>{a}</option>))}
+                    </select>
+                </div>
+              <div className="flex-1 min-w-[150px]">
+                  <label className="text-[9px] font-bold text-slate-500">Data de Entrega</label>
+                  <select value={dateFilterType} onChange={(e) => onDateFilterTypeChange(e.target.value as any)} className="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-800 outline-none">
+                      <option value="all">Não filtrar</option><option value="dueDate">Filtrar por Prazo</option>
+                  </select>
+              </div>
+              <div className="flex-1 min-w-[120px]">
+                  <label className="text-[9px] font-bold text-slate-500">De</label>
+                  <input type="date" value={startDateFilter} onChange={(e) => onStartDateFilterChange(e.target.value)} disabled={dateFilterType === 'all'} className="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-800 outline-none disabled:opacity-50"/>
+              </div>
+              <div className="flex-1 min-w-[120px]">
+                  <label className="text-[9px] font-bold text-slate-500">Até</label>
+                  <input type="date" value={endDateFilter} onChange={(e) => onEndDateFilterChange(e.target.value)} disabled={dateFilterType === 'all'} className="w-full mt-1 p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-800 outline-none disabled:opacity-50"/>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {sortedMicroTasks.map(micro => {
           const today = new Date();
           today.setHours(0, 0, 0, 0);
@@ -324,7 +745,9 @@ const ProjectTaskBoard: React.FC<ProjectTaskBoardProps> = ({
             <p className="text-slate-400 font-black uppercase text-xs tracking-widest italic">Nenhuma microatividade encontrada para os filtros selecionados.</p>
           </div>
         )}
-      </div>
+          </div>
+        </>
+      )}
       <ActivityNotificationModal
         isOpen={Boolean(notifTargetMicro)}
         activityTitle={notifTargetMicro?.name || ''}
