@@ -11,6 +11,7 @@ import ProjectGanttView from './ProjectGanttView';
 import ProjectKanbanView from './ProjectKanbanView';
 import ProjectFlowView from './ProjectFlowView';
 import ProjectActivityMap from './ProjectActivityMap';
+import { isNameMatch } from '../constants';
 
 const normalizeProjectMatchKey = (value?: string): string =>
   (value || '')
@@ -73,7 +74,10 @@ const ComiteGestorView: React.FC<ComiteGestorViewProps> = ({
   const [projVisualTab, setProjVisualTab] = useState<'map' | 'gantt' | 'kanban' | 'phases'>('phases');
   const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
 
-  const activeProjects = useMemo(() => projects.filter(p => !p.deleted), [projects]);
+  const activeProjects = useMemo(
+    () => projects.filter(p => !p.deleted && !p.deletionDate && !p.deletionReason),
+    [projects]
+  );
 
   const projectLinkedTasks = useMemo(() => {
     const projectLookup: Record<string, Project> = {};
@@ -146,25 +150,46 @@ const ComiteGestorView: React.FC<ComiteGestorViewProps> = ({
   const now = useMemo(() => new Date(), []);
   const currentMonth = useMemo(() => now.getMonth(), [now]);
   const currentYear = useMemo(() => now.getFullYear(), [now]);
+  const todayStr = useMemo(() => {
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }, [now]);
 
   const isThisMonth = useMemo(() => {
     return (dateStr: string | undefined) => {
       if (!dateStr) return false;
-      const d = new Date(dateStr + 'T00:00:00');
+      const cleanDate = dateStr.slice(0, 10);
+      const d = new Date(cleanDate + 'T00:00:00');
+      if (Number.isNaN(d.getTime())) return false;
       return d.getMonth() === currentMonth && d.getFullYear() === currentYear;
     };
   }, [currentMonth, currentYear]);
 
   // 1. Calculate dashboard statistics for each team member
   const personStatsList = useMemo(() => {
-    // Filter out other comitê gestor profiles from stats if needed, but keeping all team members
-    return teamMembers.map(member => {
+    const isMemberTask = (t: Task, memberName: string) =>
+      isNameMatch(t.projectLead, memberName) ||
+      (Array.isArray(t.collaborators) && t.collaborators.some(c => isNameMatch(c, memberName))) ||
+      isNameMatch(t.currentReviewer, memberName);
+
+    const isOpenTask = (t: Task) =>
+      !t.deleted && t.status !== 'Concluída' && t.status !== 'Não Aplicável';
+
+    const isActiveProjectStatus = (status?: string) => {
+      const st = (status || '').toLowerCase().trim();
+      return !st.includes('concl') && !st.includes('susp') && !st.includes('exclu');
+    };
+
+    const visibleMembers = teamMembers.filter(
+      m => !m.isComiteGestor && m.name !== 'Comitê Gestor' && m.name !== 'Visão Geral da Equipe'
+    );
+
+    return visibleMembers.map(member => {
       // a) Atividades em andamento:
-      // Standard tasks where member is lead or collaborator
-      const tasksInProgress = tasks.filter(t => 
-        !t.deleted && 
-        t.status === 'Em Andamento' && 
-        (t.projectLead === member.name || (Array.isArray(t.collaborators) && t.collaborators.includes(member.name)))
+      const tasksInProgress = tasks.filter(
+        t => isOpenTask(t) && t.status === 'Em Andamento' && isMemberTask(t, member.name)
       ).length;
 
       // Project microactivities with 'Em andamento'
@@ -172,7 +197,7 @@ const ComiteGestorView: React.FC<ComiteGestorViewProps> = ({
       activeProjects.forEach(p => {
         p.macroActivities?.forEach(macro => {
           macro.microActivities?.forEach(micro => {
-            if (micro.assignee === member.name && micro.status === 'Em andamento') {
+            if (isNameMatch(micro.assignee, member.name) && micro.status === 'Em andamento') {
               microInProgress++;
             }
           });
@@ -181,21 +206,19 @@ const ComiteGestorView: React.FC<ComiteGestorViewProps> = ({
 
       const inProgressCount = tasksInProgress + microInProgress;
 
-      // b) Atividades críticas:
-      // Standard tasks not completed with Alta or Urgente priority
-      const tasksCritical = tasks.filter(t => 
-        !t.deleted && 
-        t.status !== 'Concluída' && 
-        (t.priority === 'Alta' || t.priority === 'Urgente') && 
-        (t.projectLead === member.name || (Array.isArray(t.collaborators) && t.collaborators.includes(member.name)))
-      ).length;
+      // b) Atividades críticas (alinhado com Visão Geral e Atividades: críticas, urgentes ou atrasadas):
+      const tasksCritical = tasks.filter(t => {
+        if (!isOpenTask(t) || !isMemberTask(t, member.name)) return false;
+        const isOverdue = Boolean(t.completionDate && t.completionDate.slice(0, 10) < todayStr);
+        return Boolean(t.isCritical) || t.priority === 'Urgente' || isOverdue;
+      }).length;
 
       // Project microactivities with status 'A repetir / retrabalho'
       let microCritical = 0;
       activeProjects.forEach(p => {
         p.macroActivities?.forEach(macro => {
           macro.microActivities?.forEach(micro => {
-            if (micro.assignee === member.name && micro.status === 'A repetir / retrabalho') {
+            if (isNameMatch(micro.assignee, member.name) && micro.status === 'A repetir / retrabalho') {
               microCritical++;
             }
           });
@@ -204,26 +227,20 @@ const ComiteGestorView: React.FC<ComiteGestorViewProps> = ({
 
       const criticalCount = tasksCritical + microCritical;
 
-      // c) Entregas previstas no mês:
-      // Standard tasks due this month not completed
-      const tasksDueThisMonth = tasks.filter(t => 
-        !t.deleted && 
-        t.status !== 'Concluída' && 
-        t.completionDate && 
-        isThisMonth(t.completionDate) && 
-        (t.projectLead === member.name || (Array.isArray(t.collaborators) && t.collaborators.includes(member.name)))
+      // c) Entregas previstas no mês (em aberto com prazo no mês atual):
+      const tasksDueThisMonth = tasks.filter(
+        t => isOpenTask(t) && t.completionDate && isThisMonth(t.completionDate) && isMemberTask(t, member.name)
       ).length;
 
-      // Project microactivities due this month not completed
       let microDueThisMonth = 0;
       activeProjects.forEach(p => {
         p.macroActivities?.forEach(macro => {
           macro.microActivities?.forEach(micro => {
             if (
-              micro.assignee === member.name && 
-              micro.status !== 'Concluído com restrições' && 
-              micro.status !== 'Concluído e aprovado' && 
-              micro.dueDate && 
+              isNameMatch(micro.assignee, member.name) &&
+              micro.status !== 'Concluído com restrições' &&
+              micro.status !== 'Concluído e aprovado' &&
+              micro.dueDate &&
               isThisMonth(micro.dueDate)
             ) {
               microDueThisMonth++;
@@ -234,11 +251,9 @@ const ComiteGestorView: React.FC<ComiteGestorViewProps> = ({
 
       const monthlyDeliveriesCount = tasksDueThisMonth + microDueThisMonth;
 
-      // d) Projetos acompanhados:
-      // Projects where member is responsible or in the team, and not concluded
-      const projectsCount = activeProjects.filter(p => 
-        p.status !== 'Concluído' && 
-        (p.responsible === member.name || (Array.isArray(p.team) && p.team.includes(member.name)))
+      // d) Projetos ativos (projetos em andamento/planejamento sob responsabilidade do membro):
+      const projectsCount = activeProjects.filter(
+        p => isActiveProjectStatus(p.status) && isNameMatch(p.responsible, member.name)
       ).length;
 
       return {
@@ -249,7 +264,7 @@ const ComiteGestorView: React.FC<ComiteGestorViewProps> = ({
         projectsCount
       };
     });
-  }, [teamMembers, tasks, activeProjects, isThisMonth]);
+  }, [teamMembers, tasks, activeProjects, isThisMonth, todayStr]);
 
   // 1b. Calculate dashboard statistics for each project
   const projectStatsList = useMemo(() => {

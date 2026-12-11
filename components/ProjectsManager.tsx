@@ -1125,7 +1125,7 @@ const ProjectsManager: React.FC<ProjectsManagerProps> = ({
                                   >
                                     <ListPlus size={14} /> Duplicar
                                   </button>
-                                  {(isLeader || project.responsible === currentUser?.name) && (
+                                  {(isLeader || isNameMatch(project.responsible, currentUser?.name)) && (
                                     <button 
                                       onClick={(e) => {
                                         e.stopPropagation();
@@ -1250,7 +1250,7 @@ const ProjectsManager: React.FC<ProjectsManagerProps> = ({
                           >
                             <ListPlus size={14} /> Duplicar
                           </button>
-                          {(isLeader || project.responsible === currentUser?.name) && (
+                          {(isLeader || isNameMatch(project.responsible, currentUser?.name)) && (
                             <button 
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -1542,7 +1542,7 @@ const ProjectsManager: React.FC<ProjectsManagerProps> = ({
                 {selectedProject?.name}
               </h1>
               <div className="flex gap-1 no-print">
-                {(isLeader || selectedProject?.responsible === currentUser?.name) && (
+                {(isLeader || isNameMatch(selectedProject?.responsible, currentUser?.name)) && (
                   <>
                     <button onClick={handleStartEdit} className="p-1.5 text-slate-400 hover:text-teal-700 hover:bg-teal-50 rounded-lg transition" title="Editar Projeto"><Edit size={14}/></button>
                     <button onClick={() => onOpenDeletionModal({ type: 'project', ids: { projectId: selectedProject!.id }, name: selectedProject!.name })} className="p-1.5 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition" title="Excluir Projeto"><Trash2 size={14}/></button>

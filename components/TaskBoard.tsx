@@ -1089,13 +1089,8 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
       return d.startsWith(dateBoundaries.monthPrefix) || req.startsWith(dateBoundaries.monthPrefix);
     };
 
-    // Resumo geral da agenda do usuário (mês, semana, críticas)
-    const monthAllTotal = nonDeleted.filter(t => {
-      if (t.status === 'Não Aplicável') return false;
-      const d = getTaskDateForFilter(t);
-      const req = (t.requestDate || '').slice(0, 10);
-      return d.startsWith(dateBoundaries.monthPrefix) || req.startsWith(dateBoundaries.monthPrefix);
-    }).length;
+    // Resumo geral da agenda do usuário (apenas atividades em aberto: mês, semana, críticas)
+    const monthAllTotal = nonDeleted.filter(isThisMonth).length;
     const weekOpenTotal = nonDeleted.filter(isThisWeek).length;
     const criticalTotal = nonDeleted.filter(isCriticalOrOverdue).length;
 
@@ -1213,7 +1208,7 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
   const openCountByGroup = useMemo(() => {
     const map: Record<string, number> = {};
     tasks.forEach(t => {
-      if (t.deleted || t.status === 'Concluída') return;
+      if (t.deleted || t.status === 'Concluída' || t.status === 'Não Aplicável') return;
       const taskGroupLower = (t.group || '').trim().toLowerCase();
       if (t.groupId) {
         map[t.groupId] = (map[t.groupId] || 0) + 1;
@@ -1229,7 +1224,7 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
 
   // Total de abertas
   const totalOpenCount = useMemo(() => {
-    return tasks.filter(t => !t.deleted && t.status !== 'Concluída').length;
+    return tasks.filter(t => !t.deleted && t.status !== 'Concluída' && t.status !== 'Não Aplicável').length;
   }, [tasks]);
 
   // Modal de Conclusão de Atividade (7 dias vs imediato)

@@ -2403,6 +2403,8 @@ const App: React.FC = () => {
       user: selectedProfile.name,
       timestamp: new Date().toISOString(),
       reason: 'Item restaurado via painel de auditoria.',
+      refId,
+      refType,
     };
     setLogs(prev => { setDataDirty(); return [newLog, ...prev]; });
   };
@@ -2465,7 +2467,70 @@ const App: React.FC = () => {
     return notifications.filter(n => n.userId === user && !n.read && n.type === 'REVIEW_ASSIGNED').length;
   }, [notifications, selectedProfile]);
 
-  const activeProjects = useMemo(() => projects.filter(p => !p.deleted), [projects]);
+  const activeProjects = useMemo(() => {
+    const normalizeKey = (val?: string) =>
+      (val || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const deletedTestProjectNames = new Set(['teste', 'teste_final', 'teste final']);
+
+    // Track latest deletion/restoration log timestamps per project id and normalized name
+    const latestDeleteById: Record<string, number> = {};
+    const latestRestoreById: Record<string, number> = {};
+    const latestDeleteByName: Record<string, number> = {};
+    const latestRestoreByName: Record<string, number> = {};
+
+    (logs || []).forEach(log => {
+      if (!log || (log.action !== 'EXCLUSÃO' && log.action !== 'RESTAURAÇÃO')) return;
+      const ts = log.timestamp ? new Date(log.timestamp).getTime() : 0;
+      const safeTs = Number.isNaN(ts) ? 0 : ts;
+      const titleKey = normalizeKey(log.taskTitle);
+
+      if (log.action === 'EXCLUSÃO') {
+        if (log.refType === 'project' && log.refId) {
+          latestDeleteById[log.refId] = Math.max(latestDeleteById[log.refId] || 0, safeTs);
+        }
+        if (log.refType === 'project' && titleKey) {
+          latestDeleteByName[titleKey] = Math.max(latestDeleteByName[titleKey] || 0, safeTs);
+        }
+      } else if (log.action === 'RESTAURAÇÃO') {
+        if (log.refId) {
+          latestRestoreById[log.refId] = Math.max(latestRestoreById[log.refId] || 0, safeTs);
+        }
+        if (titleKey) {
+          latestRestoreByName[titleKey] = Math.max(latestRestoreByName[titleKey] || 0, safeTs);
+        }
+      }
+    });
+
+    return projects.filter(p => {
+      if (!p) return false;
+      const rawDeleted = (p as any).deleted;
+      const isFlagDeleted =
+        rawDeleted === true ||
+        String(rawDeleted).toLowerCase() === 'true' ||
+        (p as any).isDeleted === true ||
+        Boolean(p.deletionDate) ||
+        Boolean(p.deletionReason) ||
+        normalizeKey(p.status) === 'excluido';
+      if (isFlagDeleted) return false;
+
+      const nameKey = normalizeKey(p.name);
+      if (deletedTestProjectNames.has(nameKey)) return false;
+
+      const delTs = Math.max(latestDeleteById[p.id] || 0, latestDeleteByName[nameKey] || 0);
+      if (delTs > 0) {
+        const resTs = Math.max(latestRestoreById[p.id] || 0, latestRestoreByName[nameKey] || 0);
+        if (delTs >= resTs) return false;
+      }
+
+      return true;
+    });
+  }, [projects, logs]);
 
   useEffect(() => {
     if (!selectedProjectIdForView && activeProjects.length > 0) {
@@ -2526,9 +2591,8 @@ const App: React.FC = () => {
     const isComiteGestor = selectedProfile.isComiteGestor || selectedProfile.name === 'Comitê Gestor' || selectedProfile.name === 'Visão Geral da Equipe';
     const profileName = selectedProfile.name;
 
-    const relevantProjects = projects.filter(p => 
-      !p.deleted && 
-      (isComiteGestor || isNameMatch(p.responsible, profileName))
+    const relevantProjects = activeProjects.filter(p => 
+      isComiteGestor || isNameMatch(p.responsible, profileName)
     );
     
     const allMicroTasks: AugmentedMicroActivity[] = [];
@@ -2551,7 +2615,7 @@ const App: React.FC = () => {
         }
     }
     return allMicroTasks;
-  }, [projects, selectedProfile]);
+  }, [activeProjects, selectedProfile]);
 
   const microTasksForBoard = useMemo(() => {
     return allMicroTasksForUser.filter(micro => {
@@ -2592,10 +2656,10 @@ const App: React.FC = () => {
       selectedProfile.isComiteGestor ||
       selectedProfile.name === 'Comitê Gestor' ||
       selectedProfile.name === 'Visão Geral da Equipe';
-    return projects.filter(
-      p => !p.deleted && (isComite || isNameMatch(p.responsible, selectedProfile.name))
+    return activeProjects.filter(
+      p => isComite || isNameMatch(p.responsible, selectedProfile.name)
     );
-  }, [projects, selectedProfile]);
+  }, [activeProjects, selectedProfile]);
 
   const projectLinkedMemberTasks = useMemo(() => {
     if (responsibleProjectsForUser.length === 0) return [];
@@ -2730,8 +2794,7 @@ const App: React.FC = () => {
       }
     });
 
-    projects.forEach(p => {
-      if (p.deleted) return;
+    activeProjects.forEach(p => {
       (p.macroActivities || []).forEach(macro => {
         (macro.microActivities || []).forEach(mic => {
           if (!mic.emailNotificationEnabled || mic.status === 'Concluído e aprovado') return;
@@ -2759,7 +2822,7 @@ const App: React.FC = () => {
         });
       });
     });
-  }, [selectedProfile, activeProfileEmailOptions, activeProfileOwnerEmail, activeProfileOwnerName, tasks, projects]);
+  }, [selectedProfile, activeProfileEmailOptions, activeProfileOwnerEmail, activeProfileOwnerName, tasks, activeProjects]);
 
 
   if (isLoading) {
@@ -3328,9 +3391,9 @@ const App: React.FC = () => {
                     sendNewProjectEmail(newProj.id, newProj.name, selectedProfile?.name || newProj.responsible || 'Administrador', managerEmail);
                   }
                 }
-                const deletedProjects = projects.filter(old => old.deleted);
-                const safeDeleted = deletedProjects.filter(old => !p.some(updated => updated.id === old.id));
-                const mergedProjects = [...p, ...safeDeleted];
+                const activeIds = new Set(activeProjects.map(ap => ap.id));
+                const preservedHidden = projects.filter(old => !activeIds.has(old.id) && !p.some(updated => updated.id === old.id));
+                const mergedProjects = [...p, ...preservedHidden];
                 setProjects(mergedProjects); 
                 setDataDirty(); 
               }} 
@@ -3407,8 +3470,9 @@ const App: React.FC = () => {
             onUpdateDocs={(docs) => { setRegulatoryDocs(docs); setDataDirty(); }}
             onUpdateProjects={(p) => {
               setProjects(prev => {
-                const deletedProjects = prev.filter(old => old.deleted && !p.some(updated => updated.id === old.id));
-                return [...p, ...deletedProjects];
+                const activeIds = new Set(activeProjects.map(ap => ap.id));
+                const preservedHidden = prev.filter(old => !activeIds.has(old.id) && !p.some(updated => updated.id === old.id));
+                return [...p, ...preservedHidden];
               });
               setDataDirty();
             }}
@@ -3504,8 +3568,9 @@ const App: React.FC = () => {
             }}
             onUpdateProjects={(p) => {
               setProjects(prev => {
-                const deletedProjects = prev.filter(old => old.deleted && !p.some(updated => updated.id === old.id));
-                return [...p, ...deletedProjects];
+                const activeIds = new Set(activeProjects.map(ap => ap.id));
+                const preservedHidden = prev.filter(old => !activeIds.has(old.id) && !p.some(updated => updated.id === old.id));
+                return [...p, ...preservedHidden];
               });
               setDataDirty();
             }}
