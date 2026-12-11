@@ -645,6 +645,34 @@ export interface MicroActivity {
   emailNotificationLastSentAt?: string;
 }
 
+export type MacroExecutionStatus = 'Vigente' | 'Substituída' | 'Em reavaliação';
+
+export interface MacroExecutionEvidenceSnapshot {
+  id: string;
+  title: string;
+  url?: string;
+  source?: string;
+  date?: string;
+  author?: string;
+  notes?: string;
+}
+
+export interface MacroExecutionRecord {
+  id: string;
+  executionNumber: number;
+  status: MacroExecutionStatus;
+  startedAt?: string;
+  endedAt: string;
+  archivedBy?: string;
+  repeatReason: string;
+  expectedResults?: string;
+  resultLinks?: string[];
+  completionExplanation?: string;
+  microActivities: MicroActivity[];
+  decisionsList?: PlanDecisionItem[];
+  evidences?: MacroExecutionEvidenceSnapshot[];
+}
+
 export interface MacroActivity {
   id: string;
   name: string;
@@ -675,6 +703,13 @@ export interface MacroActivity {
   regulatoryPoints?: string[];
   technicalJustifications?: string[];
   referenceGuides?: PlanReferenceGuide[];
+  // Histórico de Execuções (opcional — preserva execuções anteriores sem sobrescrever)
+  currentExecutionNumber?: number;
+  currentExecutionStatus?: MacroExecutionStatus;
+  currentExecutionStartedAt?: string;
+  currentExecutionReason?: string;
+  currentExecutionStartedBy?: string;
+  executionHistory?: MacroExecutionRecord[];
 }
 
 export interface RegulatoryRecordHistoryItem {

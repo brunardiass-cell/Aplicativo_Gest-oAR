@@ -61,7 +61,8 @@ import {
   ClipboardCheck,
   Users2,
   Bell,
-  BellRing
+  BellRing,
+  RotateCcw
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { 
@@ -75,6 +76,8 @@ import {
   PlanDecisionItem,
   PlanReferenceGuide,
   MacroActivity,
+  MacroExecutionRecord,
+  MacroExecutionEvidenceSnapshot,
   RegulatoryRecordItem,
   RegulatoryRecordHistoryItem,
   ProjectContributionItem,
@@ -93,6 +96,8 @@ import {
 import { CompleteActivityModal } from './CompleteActivityModal';
 import { CriticalAlertModal } from './CriticalAlertModal';
 import { ActivityNotificationModal, ActivityNotificationConfig } from './ActivityNotificationModal';
+import { MacroExecutionHistoryModal } from './MacroExecutionHistoryModal';
+import { ProjectPlanQuickEditModal, ProjectPlanEditTab } from './ProjectPlanQuickEditModal';
 import {
   sendCriticalActivityAlert,
   cancelCriticalAlert,
@@ -651,6 +656,18 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
   const [selectedMacroForIconEdit, setSelectedMacroForIconEdit] = useState<MacroActivity | null>(null);
   const [isMacroIconModalOpen, setIsMacroIconModalOpen] = useState(false);
   const [projectIconCategoryFilter, setProjectIconCategoryFilter] = useState('Todos');
+
+  // Edição rápida do projeto e plano (fases e macroatividades)
+  const [isPlanEditModalOpen, setIsPlanEditModalOpen] = useState(false);
+  const [planEditInitialTab, setPlanEditInitialTab] = useState<ProjectPlanEditTab>('projeto');
+  const [isInlineEditingMacroName, setIsInlineEditingMacroName] = useState(false);
+  const [inlineMacroNameDraft, setInlineMacroNameDraft] = useState('');
+
+  // Histórico de Execuções da Macroatividade (opcional)
+  const [executionModalState, setExecutionModalState] = useState<{
+    isOpen: boolean;
+    mode: 'start' | 'history';
+  }>({ isOpen: false, mode: 'history' });
 
   // Presentation link and discussion comment states
   const [presentationLinkInput, setPresentationLinkInput] = useState('');
@@ -1400,6 +1417,237 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
     }
 
     onUpdateProject({ ...project, macroActivities: updatedMacros });
+  };
+
+  // Coleta documentos e evidências vinculados à execução atual da macroatividade (para preservar no histórico)
+  const collectActiveMacroEvidences = (): MacroExecutionEvidenceSnapshot[] => {
+    const items: MacroExecutionEvidenceSnapshot[] = [];
+    const seen = new Set<string>();
+    const pushItem = (item: MacroExecutionEvidenceSnapshot) => {
+      const key = `${(item.title || '').trim().toLowerCase()}|${(item.url || '').trim().toLowerCase()}`;
+      if (!item.title && !item.url) return;
+      if (seen.has(key)) return;
+      seen.add(key);
+      items.push(item);
+    };
+
+    (activeGroup.microActivities || []).forEach(mic => {
+      const link = mic.documentLink || mic.reportLink || mic.evidenceUrl;
+      if (link || mic.evidenceDescription || mic.evidenceFileName) {
+        pushItem({
+          id: `ev_mic_${mic.id}`,
+          title: mic.evidenceFileName || `Evidência: ${mic.name}`,
+          url: link,
+          source: 'Atividade',
+          date: mic.completionDate || mic.dueDate,
+          author: mic.assignee,
+          notes: mic.evidenceDescription || mic.observations || undefined
+        });
+      }
+    });
+
+    (activeGroup.decisionsList || []).forEach(dec => {
+      const link = dec.evidenceLink || dec.sharepointDocUrl;
+      if (link) {
+        pushItem({
+          id: `ev_dec_${dec.id}`,
+          title: `Decisão: ${dec.question}`,
+          url: link,
+          source: 'Decisão',
+          date: dec.date,
+          author: dec.responsible,
+          notes: dec.decision || dec.justification
+        });
+      }
+    });
+
+    (activeGroup.matchedMacro?.resultLinks || []).forEach((url, idx) => {
+      if (url && url.trim()) {
+        pushItem({
+          id: `ev_res_${idx}`,
+          title: `Resultado vinculado #${idx + 1}`,
+          url: url.trim(),
+          source: 'Resultado'
+        });
+      }
+    });
+
+    const normActiveName = activeGroup.name.toLowerCase().trim();
+    (project.contributions || []).forEach(contrib => {
+      const matchesMacro =
+        (activeGroup.macroId && (contrib.linkedMacroId === activeGroup.macroId || contrib.targetMacroActivityId === activeGroup.macroId)) ||
+        (contrib.linkedMacroName && contrib.linkedMacroName.toLowerCase().trim() === normActiveName);
+      if (matchesMacro) {
+        pushItem({
+          id: `ev_contrib_${contrib.id}`,
+          title: contrib.title,
+          url: contrib.evidenceLink || contrib.link,
+          source: contrib.origin || 'Contribuição',
+          date: contrib.date || (contrib.createdAt ? contrib.createdAt.slice(0, 10) : undefined),
+          author: contrib.author,
+          notes: contrib.content
+        });
+      }
+    });
+
+    return items;
+  };
+
+  // Inicia uma nova execução da macroatividade preservando integralmente a execução atual no histórico
+  const handleStartNewExecution = (
+    repeatReason: string,
+    previousStatus: 'Substituída' | 'Em reavaliação'
+  ) => {
+    if (isAllGroups || !activeGroup) return;
+    const nowIso = new Date().toISOString();
+    const actorName = currentUser?.name || teamMembers[0]?.name || 'Equipe';
+    const currentEvidences = collectActiveMacroEvidences();
+
+    const buildUpdatedMacro = (baseMacro: MacroActivity): MacroActivity => {
+      const existingHistory = Array.isArray(baseMacro.executionHistory) ? baseMacro.executionHistory : [];
+      const currentNumber =
+        baseMacro.currentExecutionNumber ??
+        (existingHistory.length > 0
+          ? Math.max(...existingHistory.map(h => h.executionNumber)) + 1
+          : 1);
+
+      const snapshotMicros: MicroActivity[] = JSON.parse(
+        JSON.stringify(
+          baseMacro.microActivities && baseMacro.microActivities.length > 0
+            ? baseMacro.microActivities
+            : activeGroup.microActivities || []
+        )
+      );
+
+      const snapshotDecisions: PlanDecisionItem[] = JSON.parse(
+        JSON.stringify(
+          baseMacro.decisionsList && baseMacro.decisionsList.length > 0
+            ? baseMacro.decisionsList
+            : activeGroup.decisionsList || []
+        )
+      );
+
+      const archivedExecution: MacroExecutionRecord = {
+        id: `exec_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        executionNumber: currentNumber,
+        status: previousStatus,
+        startedAt: baseMacro.currentExecutionStartedAt,
+        endedAt: nowIso,
+        archivedBy: actorName,
+        repeatReason,
+        expectedResults: baseMacro.expectedResults,
+        resultLinks: baseMacro.resultLinks ? [...baseMacro.resultLinks] : undefined,
+        completionExplanation: baseMacro.completionExplanation,
+        microActivities: snapshotMicros,
+        decisionsList: snapshotDecisions,
+        evidences: currentEvidences
+      };
+
+      const nextNumber = currentNumber + 1;
+
+      const freshMicros: MicroActivity[] = snapshotMicros.map((mic, idx) => ({
+        id: `mic_e${nextNumber}_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+        name: mic.name,
+        assignee: mic.assignee,
+        dueDate: '',
+        status: 'Planejado',
+        priority: mic.priority,
+        code: mic.code,
+        observations: '',
+        progress: 0,
+        generatesRegulatoryContent: mic.generatesRegulatoryContent,
+        templateType: mic.templateType,
+        isContracted: mic.isContracted
+      }));
+
+      const freshDecisions: PlanDecisionItem[] = snapshotDecisions.map((dec, idx) => ({
+        id: `dec_e${nextNumber}_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+        question: dec.question,
+        status: 'Pendente',
+        hasRegulatoryImpact: dec.hasRegulatoryImpact,
+        isMandatory: dec.isMandatory,
+        targetFieldKey: dec.targetFieldKey,
+        targetFieldLabel: dec.targetFieldLabel,
+        responseType: dec.responseType,
+        linkedStandardIds: dec.linkedStandardIds ? [...dec.linkedStandardIds] : undefined
+      }));
+
+      return {
+        ...baseMacro,
+        microActivities: freshMicros,
+        decisionsList: freshDecisions,
+        resultsFulfilled: false,
+        completionExplanation: undefined,
+        resultLinks: [],
+        currentExecutionNumber: nextNumber,
+        currentExecutionStatus: 'Vigente',
+        currentExecutionStartedAt: nowIso,
+        currentExecutionReason: repeatReason,
+        currentExecutionStartedBy: actorName,
+        executionHistory: [...existingHistory, archivedExecution]
+      };
+    };
+
+    let macroFound = false;
+    let nextExecNumber = 2;
+    let updatedMacros = (project.macroActivities || []).map(m => {
+      if (m.id === activeGroup.macroId || m.name.toLowerCase().trim() === activeGroup.name.toLowerCase().trim()) {
+        macroFound = true;
+        const nextM = buildUpdatedMacro(m);
+        nextExecNumber = nextM.currentExecutionNumber || 2;
+        return nextM;
+      }
+      return m;
+    });
+
+    if (!macroFound) {
+      const created = buildUpdatedMacro({
+        id: activeGroup.macroId,
+        name: activeGroup.name,
+        phase: selectedPhase,
+        expectedResults: activeGroup.description,
+        microActivities: activeGroup.microActivities,
+        keyDecisions: activeGroup.keyDecisions,
+        decisionsList: activeGroup.decisionsList,
+        regulatoryPoints: activeGroup.regulatoryPoints,
+        technicalJustifications: activeGroup.technicalJustifications,
+        referenceGuides: activeGroup.referenceGuides
+      });
+      nextExecNumber = created.currentExecutionNumber || 2;
+      updatedMacros.push(created);
+    }
+
+    const timelineEvent: ProjectHistoryEvent = {
+      id: `hist_exec_${Date.now()}`,
+      type: 'task_change',
+      eventType: 'atividade',
+      title: `Nova execução iniciada: ${activeGroup.name} (Execução ${nextExecNumber})`,
+      description: `Execução anterior preservada como "${previousStatus}". Motivo: ${repeatReason}`,
+      date: nowIso.slice(0, 10),
+      timestamp: nowIso,
+      author: actorName
+    };
+
+    onUpdateProject({
+      ...project,
+      macroActivities: updatedMacros,
+      historyTimeline: [timelineEvent, ...(project.historyTimeline || [])]
+    });
+    setExecutionModalState({ isOpen: false, mode: 'history' });
+  };
+
+  // Atualiza apenas a classificação (Substituída / Em reavaliação) de uma execução anterior sem alterar seus registros
+  const handleUpdatePastExecutionStatus = (
+    executionId: string,
+    newStatus: 'Substituída' | 'Em reavaliação'
+  ) => {
+    if (isAllGroups || !activeGroup) return;
+    updateActiveMacro(macro => ({
+      ...macro,
+      executionHistory: (macro.executionHistory || []).map(exec =>
+        exec.id === executionId ? { ...exec, status: newStatus } : exec
+      )
+    }));
   };
 
   const handleOpenEditDecision = (decision: PlanDecisionItem) => {
@@ -3315,11 +3563,14 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
 
           <button
             type="button"
-            onClick={() => setIsNewTermModalOpen(true)}
+            onClick={() => {
+              setPlanEditInitialTab('projeto');
+              setIsPlanEditModalOpen(true);
+            }}
             className="px-4 py-2 bg-teal-700 hover:bg-teal-800 text-white rounded-xl text-xs font-black transition flex items-center gap-1.5 shadow-2xs cursor-pointer"
           >
             <Edit size={14} />
-            <span>Editar projeto</span>
+            <span>Editar projeto e plano</span>
           </button>
 
           <button
@@ -4610,9 +4861,22 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
             
             {/* Card: FASES DO PROJETO */}
             <div className="bg-white rounded-3xl p-5 border border-slate-200/90 shadow-2xs space-y-4">
-              <h3 className="text-xs font-black text-slate-700 uppercase tracking-wider">
-                FASES DO PROJETO
-              </h3>
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-black text-slate-700 uppercase tracking-wider">
+                  FASES DO PROJETO
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPlanEditInitialTab('fases');
+                    setIsPlanEditModalOpen(true);
+                  }}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-teal-700 hover:bg-teal-50 transition cursor-pointer"
+                  title="Editar, adicionar ou reordenar fases do projeto"
+                >
+                  <Pencil size={13} />
+                </button>
+              </div>
 
               <div className="space-y-2.5">
                 {phasesList.map((phase, idx) => {
@@ -4668,10 +4932,21 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
 
             {/* Card: GRUPOS DE ATIVIDADES DA FASE */}
             <div className="bg-white rounded-3xl p-5 border border-slate-200/90 shadow-2xs space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <h3 className="text-xs font-black text-slate-700 uppercase tracking-wider">
                   GRUPOS DE ATIVIDADES DA {selectedPhase.toUpperCase()}
                 </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPlanEditInitialTab('macros');
+                    setIsPlanEditModalOpen(true);
+                  }}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-teal-700 hover:bg-teal-50 transition cursor-pointer shrink-0"
+                  title="Editar ou adicionar macroatividades desta fase"
+                >
+                  <Pencil size={13} />
+                </button>
               </div>
 
               {/* Botão Todos os Grupos (Item 1) */}
@@ -4774,14 +5049,18 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
                 ref={journeyScrollRef}
                 className="overflow-x-auto pb-4 pt-1 flex gap-3.5 no-scrollbar scroll-smooth snap-x"
               >
-                {currentPhaseGroups.slice(0, 8).map((group, idx) => {
+                {currentPhaseGroups.map((group, idx) => {
                   const isSelected = selectedGroupIndex === idx;
                   const isCompleted = group.progress === 100;
                   const isInProgress = group.progress > 0 && group.progress < 100;
+                  const execHistoryCount = group.matchedMacro?.executionHistory?.length || 0;
+                  const currentExecNumber =
+                    group.matchedMacro?.currentExecutionNumber ??
+                    (execHistoryCount > 0 ? execHistoryCount + 1 : 1);
 
                   return (
                     <div
-                      key={group.name}
+                      key={group.macroId || group.name}
                       onClick={() => setSelectedGroupIndex(idx)}
                       className={`min-w-[175px] max-w-[190px] p-3.5 rounded-2xl border transition-all cursor-pointer flex flex-col justify-between shrink-0 snap-start select-none ${
                         isSelected 
@@ -4799,8 +5078,8 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
                     >
                       <div className="space-y-2">
                         {/* Number badge and Progress badge */}
-                        <div className="flex items-center justify-between">
-                          <div className={`w-5 h-5 rounded-full font-black text-[11px] flex items-center justify-center ${
+                        <div className="flex items-center justify-between gap-1">
+                          <div className={`w-5 h-5 rounded-full font-black text-[11px] flex items-center justify-center shrink-0 ${
                             isCompleted 
                               ? 'bg-blue-600 text-white' 
                               : isInProgress
@@ -4809,15 +5088,25 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
                           }`}>
                             {group.number}
                           </div>
-                          <span className={`text-[10px] font-black px-1.5 py-0.5 rounded-md ${
-                            isCompleted 
-                              ? 'bg-emerald-100 text-emerald-800' 
-                              : isInProgress 
-                                ? 'bg-amber-100 text-amber-800' 
-                                : 'bg-slate-100 text-slate-500'
-                          }`}>
-                            {group.progress}%
-                          </span>
+                          <div className="flex items-center gap-1">
+                            {execHistoryCount > 0 && (
+                              <span
+                                className="text-[9px] font-black px-1.5 py-0.5 rounded-md bg-teal-100 text-teal-800 border border-teal-200"
+                                title={`Execução ${currentExecNumber} vigente (${execHistoryCount} anterior${execHistoryCount > 1 ? 'es' : ''} no histórico)`}
+                              >
+                                Exec. {currentExecNumber}
+                              </span>
+                            )}
+                            <span className={`text-[10px] font-black px-1.5 py-0.5 rounded-md ${
+                              isCompleted 
+                                ? 'bg-emerald-100 text-emerald-800' 
+                                : isInProgress 
+                                  ? 'bg-amber-100 text-amber-800' 
+                                  : 'bg-slate-100 text-slate-500'
+                            }`}>
+                              {group.progress}%
+                            </span>
+                          </div>
                         </div>
 
                         {/* Group Title */}
@@ -4883,14 +5172,14 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
 
                   {/* Status node circles under each step */}
                   <div className="flex justify-between relative z-10 px-6">
-                    {currentPhaseGroups.slice(0, 8).map((group, idx) => {
+                    {currentPhaseGroups.map((group, idx) => {
                       const isSelected = selectedGroupIndex === idx;
                       const isCompleted = group.progress === 100;
                       const isInProgress = group.progress > 0 && group.progress < 100;
 
                       return (
                         <div 
-                          key={group.name} 
+                          key={group.macroId || group.name} 
                           onClick={() => setSelectedGroupIndex(idx)}
                           className="flex flex-col items-center cursor-pointer transition-transform hover:scale-105"
                           title={`${group.name}: ${group.progress}%`}
@@ -4954,14 +5243,94 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
                     </div>
                     <div className="space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <h2 className="text-xl font-black text-slate-900 tracking-tight">
-                          {activeGroup.name}
-                        </h2>
+                        {!isAllGroups && isInlineEditingMacroName ? (
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={inlineMacroNameDraft}
+                              onChange={e => setInlineMacroNameDraft(e.target.value)}
+                              onKeyDown={e => {
+                                if (e.key === 'Enter') {
+                                  const val = inlineMacroNameDraft.trim();
+                                  if (val && val !== activeGroup.name) {
+                                    updateActiveMacro(m => ({ ...m, name: val }));
+                                  }
+                                  setIsInlineEditingMacroName(false);
+                                } else if (e.key === 'Escape') {
+                                  setIsInlineEditingMacroName(false);
+                                }
+                              }}
+                              onBlur={() => {
+                                const val = inlineMacroNameDraft.trim();
+                                if (val && val !== activeGroup.name) {
+                                  updateActiveMacro(m => ({ ...m, name: val }));
+                                }
+                                setIsInlineEditingMacroName(false);
+                              }}
+                              autoFocus
+                              className="px-2.5 py-1 text-base font-black text-slate-900 bg-slate-50 border border-teal-400 rounded-xl outline-none focus:ring-2 focus:ring-teal-500/20"
+                            />
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-1.5">
+                            <h2 className="text-xl font-black text-slate-900 tracking-tight">
+                              {activeGroup.name}
+                            </h2>
+                            {!isAllGroups && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setInlineMacroNameDraft(activeGroup.name);
+                                  setIsInlineEditingMacroName(true);
+                                }}
+                                className="p-1 rounded-lg text-slate-300 hover:text-teal-700 hover:bg-teal-50 transition cursor-pointer"
+                                title="Renomear macroatividade"
+                              >
+                                <Pencil size={13} />
+                              </button>
+                            )}
+                          </div>
+                        )}
                         {renderStatusBadge(activeGroup.progress === 100 ? 'Concluída' : activeGroup.progress > 0 ? 'Em andamento' : 'Pendente')}
+                        {!isAllGroups && (activeGroup.matchedMacro?.executionHistory?.length || 0) > 0 && (
+                          <span
+                            className="px-2.5 py-0.5 rounded-full text-[10px] font-black bg-teal-50 text-teal-800 border border-teal-200"
+                            title={activeGroup.matchedMacro?.currentExecutionReason ? `Motivo: ${activeGroup.matchedMacro.currentExecutionReason}` : 'Execução vigente'}
+                          >
+                            Execução {activeGroup.matchedMacro?.currentExecutionNumber ?? ((activeGroup.matchedMacro?.executionHistory?.length || 0) + 1)} • Vigente
+                          </span>
+                        )}
                       </div>
                       <p className="text-xs text-slate-500 max-w-xl leading-relaxed">
                         {activeGroup.description}
                       </p>
+
+                      {/* Ações opcionais de Histórico de Execuções (exibidas apenas quando etapa está concluída ou já possui histórico) */}
+                      {!isAllGroups && (activeGroup.progress === 100 || (activeGroup.matchedMacro?.executionHistory?.length || 0) > 0) && (
+                        <div className="flex flex-wrap items-center gap-2 pt-1.5">
+                          {(activeGroup.matchedMacro?.executionHistory?.length || 0) > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setExecutionModalState({ isOpen: true, mode: 'history' })}
+                              className="px-2.5 py-1 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold transition flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <HistoryIcon size={12} />
+                              Histórico ({activeGroup.matchedMacro?.executionHistory?.length})
+                            </button>
+                          )}
+                          {activeGroup.progress === 100 && (
+                            <button
+                              type="button"
+                              onClick={() => setExecutionModalState({ isOpen: true, mode: 'start' })}
+                              className="px-2.5 py-1 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 text-[11px] font-bold transition flex items-center gap-1.5 cursor-pointer"
+                              title="Iniciar nova execução preservando os registros atuais no histórico"
+                            >
+                              <RotateCcw size={12} />
+                              Nova execução
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -8432,6 +8801,35 @@ export const ProjectDetailView: React.FC<ProjectDetailViewProps> = ({
             });
           }
           setNotifModalMicro(null);
+        }}
+      />
+
+      <MacroExecutionHistoryModal
+        isOpen={executionModalState.isOpen && !isAllGroups}
+        mode={executionModalState.mode}
+        macroName={activeGroup?.name || ''}
+        phaseName={selectedPhase}
+        macro={activeGroup?.matchedMacro}
+        currentMicroActivities={activeGroup?.microActivities || []}
+        currentDecisions={activeGroup?.decisionsList || []}
+        currentEvidencesCount={executionModalState.isOpen ? collectActiveMacroEvidences().length : 0}
+        isCurrentCompleted={activeGroup?.progress === 100}
+        onClose={() => setExecutionModalState(prev => ({ ...prev, isOpen: false }))}
+        onSwitchMode={nextMode => setExecutionModalState({ isOpen: true, mode: nextMode })}
+        onStartNewExecution={handleStartNewExecution}
+        onUpdatePastExecutionStatus={handleUpdatePastExecutionStatus}
+      />
+
+      <ProjectPlanQuickEditModal
+        isOpen={isPlanEditModalOpen}
+        initialTab={planEditInitialTab}
+        initialPhase={selectedPhase}
+        project={project}
+        phasesList={phasesList}
+        teamMembers={teamMembers}
+        onClose={() => setIsPlanEditModalOpen(false)}
+        onSaveProject={updatedProject => {
+          onUpdateProject(updatedProject);
         }}
       />
 
